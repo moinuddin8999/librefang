@@ -9,6 +9,7 @@
 
 mod commands;
 mod connection;
+mod error_handler;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod server;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -198,6 +199,48 @@ fn mobile_main() {
 /// `server_url` — CLI `--server-url` override (remote mode).
 /// `force_local` — CLI `--local` flag (skip connection screen, start local).
 pub fn run(server_url: Option<String>, force_local: bool) {
+    // Wrap entire startup in error handler
+    if let Err(e) = run_inner(server_url, force_local) {
+        let (title, message) = match e.as_ref() {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            ErrorContext::Server(server_err) => error_handler::format_server_error(server_err),
+            ErrorContext::Startup(msg) => ("Startup Failed".to_string(), msg.clone()),
+            ErrorContext::Other(msg) => ("Error".to_string(), msg.clone()),
+        };
+        error_handler::show_startup_error(&title, &message);
+        std::process::exit(1);
+    }
+}
+
+/// Error context for startup failures
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+enum ErrorContext {
+    Server(server::ServerError),
+    Startup(String),
+    Other(String),
+}
+
+#[cfg(any(target_os = "ios", target_os = "android"))]
+enum ErrorContext {
+    Startup(String),
+    Other(String),
+}
+
+impl std::fmt::Display for ErrorContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            ErrorContext::Server(e) => write!(f, "{}", e),
+            ErrorContext::Startup(e) => write!(f, "{}", e),
+            ErrorContext::Other(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+type StartupResult<T> = Result<T, Box<ErrorContext>>;
+
+/// Inner startup logic with proper error handling
+fn run_inner(server_url: Option<String>, force_local: bool) -> StartupResult<()> {
     // Init tracing
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -209,7 +252,9 @@ pub fn run(server_url: Option<String>, force_local: bool) {
     info!("Starting LibreFang Desktop...");
 
     // Load ~/.librefang/.env into process environment (system env takes priority).
-    dotenv::load_dotenv();
+    if let Err(e) = dotenv::load_dotenv() {
+        warn!("Failed to load .env file: {}", e);
+    }
 
     // Resolve connection mode (priority: CLI > env var > saved preference > connection screen)
     let mode = if let Some(ref url) = server_url {
@@ -247,14 +292,14 @@ pub fn run(server_url: Option<String>, force_local: bool) {
     let (initial_url, server_handle, is_remote) = match &mode {
         StartupMode::Remote(url) => {
             if let Err(e) = validate_server_url(url) {
-                eprintln!("{e}");
-                std::process::exit(1);
+                return Err(Box::new(ErrorContext::Startup(e)));
             }
             info!("Remote mode: connecting to {url}");
             (url.clone(), None, true)
         }
         StartupMode::Local => {
-            let handle = server::start_server().expect("Failed to start LibreFang server");
+            let handle = server::start_server()
+                .map_err(|e| Box::new(ErrorContext::Server(e)))?;
             let port = handle.port;
             info!("LibreFang server running on port {port}");
             (format!("http://127.0.0.1:{port}"), Some(handle), false)
@@ -270,8 +315,7 @@ pub fn run(server_url: Option<String>, force_local: bool) {
     let (initial_url, is_remote) = match &mode {
         StartupMode::Remote(url) => {
             if let Err(e) = validate_server_url(url) {
-                eprintln!("{e}");
-                std::process::exit(1);
+                return Err(Box::new(ErrorContext::Startup(e)));
             }
             info!("Remote mode: connecting to {url}");
             (url.clone(), true)
@@ -529,7 +573,7 @@ pub fn run(server_url: Option<String>, force_local: bool) {
             let _ = (window, event);
         })
         .build(tauri::generate_context!())
-        .expect("Failed to build Tauri application")
+        .map_err(|e| Box::new(ErrorContext::Startup(format!("Failed to build Tauri application: {}", e))))?
         .run(|_app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 info!("Tauri app exit requested");
@@ -540,6 +584,7 @@ pub fn run(server_url: Option<String>, force_local: bool) {
     info!("Tauri app closed, shutting down...");
     // The ServerHandle's Drop impl will signal shutdown automatically when
     // Tauri's managed state is dropped.
+    Ok(())
 }
 
 #[cfg(test)]
